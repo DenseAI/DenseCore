@@ -74,6 +74,17 @@ densecore::TransformerGraphExecutionPlan densecore::llm::graph::ResolveExecution
         return plan;
     }
 
+    if (model->arch == ModelArch::QWEN4) {
+        // Qwen4 replaces every residual/norm with hyper-connection streams and
+        // adds QSA + n-gram embeddings. The Qwen3.5 inline hybrid graph would load
+        // its GDN/MoE weights and produce plausible-looking garbage, so refuse
+        // until the dedicated Qwen4 builder is qualified.
+        plan.route = TransformerGraphExecutionRoute::Reject;
+        plan.debug_reason =
+            "qwen4 (qwen4exp) graph builder is not implemented yet; loading is supported, execution is not";
+        return plan;
+    }
+
     const bool qwen_hybrid_ssm = IsQwen35FamilyHybridSSM(model);
     if (qwen_hybrid_ssm) {
         auto& capabilities = plan.resolution.capabilities;

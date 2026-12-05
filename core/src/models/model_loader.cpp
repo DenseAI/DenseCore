@@ -1,4 +1,5 @@
 #include "densecore/models/model_loader.h"
+#include "densecore/models/qwen4_metadata.h"
 
 #include <ggml-alloc.h>
 #include <ggml-cpu.h>
@@ -2359,9 +2360,8 @@ TransformerModel* LoadGGUFModel(const char* path) {
             prefixes.push_back(arch);
         }
         if (model->arch_flags.is_hybrid_ssm) {
-            static const char* kHybridPrefixes[] = {"qwen35moe",    "qwen3_5_moe", "qwen3_5_moe_text",
-                                                    "qwen3_5_text", "qwen35",      "qwen36",
-                                                    "qwen38"};
+            static const char* kHybridPrefixes[] = {"qwen35moe", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_5_text",
+                                                    "qwen35",    "qwen36",      "qwen38",           "qwen4exp"};
             for (const char* prefix : kHybridPrefixes) {
                 if (!prefix) continue;
                 if (std::find(prefixes.begin(), prefixes.end(), prefix) == prefixes.end()) {
@@ -2578,6 +2578,36 @@ TransformerModel* LoadGGUFModel(const char* path) {
         model->hparams.n_layer = executable_layers;
         model->skipped_mtp_layer_count = nextn_layers;
         std::cout << "[DenseCore] Qwen3.8 text-only load: gguf_layers=" << model->gguf_declared_layer_count
+                  << " executable_trunk_layers=" << model->hparams.n_layer
+                  << " skipped_mtp_layers=" << model->skipped_mtp_layer_count << std::endl;
+    }
+    if (model->variant == ModelVariant::QWEN4) {
+        // Qwen4 ships its MTP head as trailing blocks (blk.40 for the 40-layer
+        // trunk). The trunk never reads them, so drop them from the executable
+        // depth; speculative decoding over the MTP head is not implemented.
+        uint32_t nextn_layers = 0;
+        get_u32("nextn_predict_layers", nextn_layers);
+        if (nextn_layers > 1) {
+            return fail_load("Qwen4 support handles at most one trailing NextN/MTP layer, got " +
+                             std::to_string(nextn_layers));
+        }
+        if (nextn_layers >= model->gguf_declared_layer_count) {
+            return fail_load("Qwen4 GGUF declares no trunk layers besides its NextN/MTP layers");
+        }
+        if (nextn_layers == 1) {
+            const uint32_t executable_layers = model->gguf_declared_layer_count - nextn_layers;
+            const std::string mtp_prefix = "blk." + std::to_string(executable_layers) + ".";
+            const std::string after_mtp_prefix = "blk." + std::to_string(executable_layers + nextn_layers) + ".";
+            if (!has_tensor_with_prefix(mtp_prefix)) {
+                return fail_load("Qwen4 GGUF is missing the trailing " + mtp_prefix + "* NextN/MTP tensors");
+            }
+            if (has_tensor_with_prefix(after_mtp_prefix)) {
+                return fail_load("Qwen4 GGUF has tensors after its single trailing NextN/MTP layer");
+            }
+            model->hparams.n_layer = executable_layers;
+            model->skipped_mtp_layer_count = nextn_layers;
+        }
+        std::cout << "[DenseCore] Qwen4 text load: gguf_layers=" << model->gguf_declared_layer_count
                   << " executable_trunk_layers=" << model->hparams.n_layer
                   << " skipped_mtp_layers=" << model->skipped_mtp_layer_count << std::endl;
     }
@@ -2938,11 +2968,32 @@ TransformerModel* LoadGGUFModel(const char* path) {
 
         std::vector<std::string> layer_types;
         get_str_array("layer_types", layer_types);
+        // Qwen4 exports the schedule as a bool array over every block, MTP included.
+        std::vector<uint8_t> recurrent_layers;
+        if (model->arch == ModelArch::QWEN4) {
+            get_u8_array("attention.recurrent_layers", recurrent_layers);
+            if (!recurrent_layers.empty() &&
+                recurrent_layers.size() != static_cast<size_t>(model->gguf_declared_layer_count)) {
+                return fail_hybrid_ssm("attention.recurrent_layers length differs from block_count");
+            }
+        }
         if (!layer_types.empty() && layer_types.size() != static_cast<size_t>(model->hparams.n_layer) &&
             layer_types.size() != static_cast<size_t>(model->gguf_declared_layer_count)) {
             return fail_hybrid_ssm("partial hybrid layer_types export");
         }
-        if (!layer_types.empty()) {
+        if (!recurrent_layers.empty()) {
+            model->hybrid_layer_is_ssm.assign(recurrent_layers.begin(),
+                                              recurrent_layers.begin() + model->hparams.n_layer);
+            if (model->ssm_full_attn_interval > 0) {
+                for (uint32_t i = 0; i < model->hparams.n_layer; ++i) {
+                    const bool expected_ssm =
+                        (i % model->ssm_full_attn_interval) != static_cast<uint32_t>(model->ssm_full_attn_interval - 1);
+                    if ((model->hybrid_layer_is_ssm[i] != 0) != expected_ssm) {
+                        return fail_hybrid_ssm("attention.recurrent_layers disagrees with full_attention_interval");
+                    }
+                }
+            }
+        } else if (!layer_types.empty()) {
             model->hybrid_layer_is_ssm.assign(model->hparams.n_layer, 0);
             for (size_t i = 0; i < static_cast<size_t>(model->hparams.n_layer); ++i) {
                 std::string type = layer_types[i];
@@ -2966,8 +3017,8 @@ TransformerModel* LoadGGUFModel(const char* path) {
                     }
                 }
             }
-        } else if (model->arch == ModelArch::QWEN35 && has_full_attention_interval_key &&
-                   model->ssm_full_attn_interval == 4) {
+        } else if ((model->arch == ModelArch::QWEN35 || model->arch == ModelArch::QWEN4) &&
+                   has_full_attention_interval_key && model->ssm_full_attn_interval == 4) {
             const int full_attention_phase = 3;
             model->hybrid_layer_is_ssm.assign(model->hparams.n_layer, 1);
             for (uint32_t i = 0; i < model->hparams.n_layer; ++i) {
@@ -3012,6 +3063,62 @@ TransformerModel* LoadGGUFModel(const char* path) {
                   << std::endl;
         std::cout << "[DenseCore] Hybrid schedule summary: ssm_layers=" << n_ssm_layers
                   << " attention_layers=" << n_full_attn_layers << std::endl;
+        if (model->arch == ModelArch::QWEN4) {
+            std::string qwen4_error;
+            if (!densecore::models::ParseQwen4HyperParams(ctx_gguf, arch, model->hparams.n_layer,
+                                                          model->hybrid_layer_is_ssm, &model->qwen4, &qwen4_error)) {
+                return fail_load(qwen4_error);
+            }
+            const auto& q4 = model->qwen4;
+            std::cout << "[DenseCore] Qwen4 params: hc_count=" << q4.hc_count << " hc_low_rank=" << q4.hc_low_rank
+                      << " indexer_heads=" << q4.indexer_n_head << " indexer_dim=" << q4.indexer_head_dim
+                      << " indexer_top_k=" << q4.indexer_top_k << " compress_ratio=" << q4.indexer_compress_ratio
+                      << " ple_layer=" << q4.ple_layer << " ple_heads=" << q4.ple_n_heads
+                      << " ple_dim=" << q4.ple_head_dim << std::endl;
+
+            // The Qwen4 graph is only qualified for the published 35B-A3B text
+            // profile. Other qwen4exp sizes fail closed until they are validated.
+            bool allow_small_qwen4_fixture = false;
+            const int fixture_idx = gguf_find_key(ctx_gguf, "densecore.test.allow_small_qwen4_fixture");
+            if (fixture_idx != -1 && gguf_get_kv_type(ctx_gguf, fixture_idx) == GGUF_TYPE_BOOL) {
+                allow_small_qwen4_fixture = gguf_get_val_bool(ctx_gguf, fixture_idx);
+            }
+            std::vector<std::string> mismatches;
+            auto expect = [&](bool ok, const char* field) {
+                if (!ok) mismatches.emplace_back(field);
+            };
+            expect(model->hparams.n_embd == 2048, "embedding_length");
+            expect(model->hparams.n_layer == 40, "trunk_layers");
+            expect(model->skipped_mtp_layer_count == 1, "nextn_predict_layers");
+            expect(model->ssm_full_attn_interval == 4, "full_attention_interval");
+            expect(model->hparams.n_head == 16, "attention.head_count");
+            expect(model->hparams.n_head_kv == 2, "attention.head_count_kv");
+            expect(model->hparams.n_embd_head_k == 256, "attention.key_length");
+            expect(model->ssm_group_count == 16 && model->ssm_time_step_rank == 32, "linear_attention_heads");
+            expect(model->ssm_state_size == 128 && model->ssm_inner_size == 4096, "linear_attention_dims");
+            expect(model->ssm_conv_kernel == 4, "ssm.conv_kernel");
+            expect(model->hparams.n_experts == 256 && model->hparams.n_experts_used == 8, "experts");
+            expect(q4.hc_count == 4 && q4.hc_low_rank == 256, "hyper_connection");
+            expect(q4.indexer_n_head == 4 && q4.indexer_head_dim == 128 && q4.indexer_top_k == 2048 &&
+                       q4.indexer_compress_ratio == 4,
+                   "attention.indexer");
+            expect(q4.ple_layer == 1 && q4.ple_ngram_size == 3 && q4.ple_heads_per_ngram == 8 &&
+                       q4.ple_head_dim == 128 && q4.ple_conv_kernel == 4,
+                   "ple");
+            if (!mismatches.empty()) {
+                std::string joined;
+                for (size_t i = 0; i < mismatches.size(); ++i) {
+                    joined += (i ? ", " : "") + mismatches[i];
+                }
+                if (!allow_small_qwen4_fixture) {
+                    return fail_load("Qwen4 support is qualified only for the Qwen4-35B-A3B text profile; "
+                                     "this GGUF differs in: " +
+                                     joined);
+                }
+                std::cout << "[DenseCore] Qwen4 test fixture profile accepted (differs in: " << joined << ")"
+                          << std::endl;
+            }
+        }
         if (model->variant == ModelVariant::QWEN36 || model->variant == ModelVariant::QWEN38) {
             struct QwenFamilyExpectedProfile {
                 const char* name = "dense-27b";
@@ -4097,6 +4204,163 @@ TransformerModel* LoadGGUFModel(const char* path) {
                           << "] k_norm[" << k_norm->ne[0] << "]" << std::endl;
             }
         }
+    }
+
+    if (model->arch == ModelArch::QWEN4) {
+        // Bind and shape-check every Qwen4-specific tensor here so a converter
+        // or quantizer mismatch rejects the load instead of surfacing as a wrong
+        // matmul shape (or silently wrong output) at the first request.
+        const auto& q4 = model->qwen4;
+        const int64_t n_embd = model->hparams.n_embd;
+        const int64_t hc = q4.hc_count;
+        const int64_t hc_dim = hc * n_embd;
+        const int64_t low_rank = q4.hc_low_rank;
+        const int64_t ssm_conv_channels =
+            static_cast<int64_t>(model->ssm_inner_size) + 2 * int64_t(model->ssm_group_count) * model->ssm_state_size;
+        const int64_t ssm_value_dim = model->ssm_inner_size;
+        const int64_t ssm_value_heads = model->ssm_time_step_rank;
+        const int64_t head_dim = model->hparams.n_embd_head_k;
+        const int64_t n_head = model->hparams.n_head;
+        const int64_t n_head_kv = model->hparams.n_head_kv;
+
+        auto shape_is = [](const ggml_tensor* t, int64_t ne0, int64_t ne1) {
+            return t && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1;
+        };
+        auto describe = [](const ggml_tensor* t) {
+            if (!t) return std::string("missing");
+            return "[" + std::to_string(t->ne[0]) + "," + std::to_string(t->ne[1]) + "," + std::to_string(t->ne[2]) +
+                   "," + std::to_string(t->ne[3]) + "]";
+        };
+        auto require = [&](const ggml_tensor* t, int64_t ne0, int64_t ne1, const std::string& name) -> bool {
+            if (shape_is(t, ne0, ne1)) return true;
+            std::cerr << "[DenseCore] FATAL: Qwen4 tensor " << name << " is " << describe(t) << ", expected [" << ne0
+                      << "," << ne1 << ",1,1]" << std::endl;
+            return false;
+        };
+        // Row-range view over a merged [a | b] projection; both halves read the same input.
+        auto row_view = [&](ggml_tensor* src, int64_t row0, int64_t rows, const std::string& name) -> ggml_tensor* {
+            ggml_tensor* view = ggml_view_2d(model->ctx_views, src, src->ne[0], rows, src->nb[1],
+                                             static_cast<size_t>(row0) * src->nb[1]);
+            if (view) ggml_set_name(view, name.c_str());
+            return view;
+        };
+
+        model->qwen4_output_hc_norm = get_tensor("output_hc_norm.weight");
+        model->qwen4_output_hc_down = get_tensor("output_hc_down.weight");
+        model->qwen4_output_hc_up = get_tensor("output_hc_up.weight");
+        if (!require(model->qwen4_output_hc_norm, hc_dim, 1, "output_hc_norm.weight") ||
+            !require(model->qwen4_output_hc_down, hc_dim, low_rank, "output_hc_down.weight") ||
+            !require(model->qwen4_output_hc_up, low_rank, hc_dim, "output_hc_up.weight")) {
+            return fail_load("Qwen4 output hyper-connection mixer tensors are missing or mis-shaped");
+        }
+        if (model->output_norm) {
+            return fail_load("Qwen4 GGUF carries an output_norm; the final hyper-connection mixer is the output norm");
+        }
+
+        ggml_tensor* ple_table = get_tensor("per_layer_token_embd.weight");
+        if (q4.HasPle()) {
+            const uint64_t required_rows = densecore::models::Qwen4PleRequiredRows(q4);
+            if (!ple_table || ple_table->ne[0] != static_cast<int64_t>(q4.ple_head_dim) ||
+                static_cast<uint64_t>(ple_table->ne[1]) < required_rows || ple_table->ne[2] != 1) {
+                std::cerr << "[DenseCore] FATAL: Qwen4 per_layer_token_embd.weight is " << describe(ple_table)
+                          << ", expected [" << q4.ple_head_dim << ", >=" << required_rows << "]" << std::endl;
+                return fail_load("Qwen4 n-gram embedding table is missing or too small for its hash ranges");
+            }
+            model->qwen4_ple_token_embeddings = ple_table;
+        } else if (ple_table) {
+            return fail_load("Qwen4 GGUF has an n-gram embedding table but no ple.* metadata");
+        }
+
+        for (uint32_t i = 0; i < model->hparams.n_layer; ++i) {
+            const std::string p = "blk." + std::to_string(i) + ".";
+            auto& layer = model->layers[i];
+            auto bind = [&](const char* key, int64_t ne0, int64_t ne1) -> bool {
+                ggml_tensor* t = get_layer_tensor_any(i, {key});
+                layer.Set(key, t);
+                return require(t, ne0, ne1, p + key);
+            };
+            bool ok = bind(model_keys::kHcAttnNorm, hc_dim, 1) &&
+                      bind(model_keys::kHcAttnDownInject, hc_dim, low_rank + hc) &&
+                      bind(model_keys::kHcAttnUp, low_rank, hc_dim) && bind(model_keys::kHcFfnNorm, hc_dim, 1) &&
+                      bind(model_keys::kHcFfnDownInject, hc_dim, low_rank + hc) &&
+                      bind(model_keys::kHcFfnUp, low_rank, hc_dim);
+            if (!ok) return fail_load("Qwen4 hyper-connection tensors are missing or mis-shaped");
+            if (layer.Get(model_keys::kAttnNorm) || layer.Get(model_keys::kFfnNorm)) {
+                return fail_load(
+                    "Qwen4 GGUF carries per-layer attn/ffn norms that its hyper-connection graph never reads");
+            }
+
+            if (model->IsHybridSSMLayer(static_cast<int>(i))) {
+                if (!layer.Get(model_keys::kAttnQkvWeight) || !layer.Get(model_keys::kAttnGate)) {
+                    ggml_tensor* qkv_gate = get_layer_tensor_any(i, {"attn_qkv_gate.weight"});
+                    if (!require(qkv_gate, n_embd, ssm_conv_channels + ssm_value_dim, p + "attn_qkv_gate.weight")) {
+                        return fail_load("Qwen4 linear-attention qkv/gate projection is missing or mis-shaped");
+                    }
+                    // Rows [0, conv_channels) are q|k|v, the remaining value_dim rows are z.
+                    layer.Set(model_keys::kAttnQkvWeight,
+                              row_view(qkv_gate, 0, ssm_conv_channels, p + "attn_qkv.weight"));
+                    layer.Set(model_keys::kAttnGate,
+                              row_view(qkv_gate, ssm_conv_channels, ssm_value_dim, p + "attn_gate.weight"));
+                }
+                ggml_tensor* beta_alpha = get_layer_tensor_any(i, {"ssm_beta_alpha.weight"});
+                if (beta_alpha) {
+                    if (!require(beta_alpha, n_embd, 2 * ssm_value_heads, p + "ssm_beta_alpha.weight")) {
+                        return fail_load("Qwen4 ssm_beta_alpha projection is mis-shaped");
+                    }
+                    // Plain [beta | alpha] row blocks in V-head order (not Qwen3-Next's grouped ssm_ba).
+                    layer.Set(model_keys::kSSMBeta, row_view(beta_alpha, 0, ssm_value_heads, p + "ssm_beta.weight"));
+                    layer.Set(model_keys::kSSMAlpha,
+                              row_view(beta_alpha, ssm_value_heads, ssm_value_heads, p + "ssm_alpha.weight"));
+                }
+                if (!layer.Get(model_keys::kAttnQkvWeight) || !layer.Get(model_keys::kAttnGate) ||
+                    !layer.Get(model_keys::kSSMAlpha) || !layer.Get(model_keys::kSSMBeta) ||
+                    !layer.Get(model_keys::kSSMConv1d) || !layer.Get(model_keys::kSSMA) ||
+                    !layer.Get(model_keys::kSSMDtBias) || !layer.Get(model_keys::kSSMNorm) ||
+                    !layer.Get(model_keys::kSSMOut)) {
+                    return fail_load("Qwen4 linear-attention layer " + std::to_string(i) + " is missing tensors");
+                }
+            } else {
+                ok =
+                    require(layer.Get(model_keys::kAttnQWeight), n_embd, 2 * n_head * head_dim, p + "attn_q.weight") &&
+                    require(layer.Get(model_keys::kAttnKWeight), n_embd, n_head_kv * head_dim, p + "attn_k.weight") &&
+                    require(layer.Get(model_keys::kAttnVWeight), n_embd, n_head_kv * head_dim, p + "attn_v.weight") &&
+                    require(layer.Get(model_keys::kAttnOWeight), n_head * head_dim, n_embd, p + "attn_output.weight") &&
+                    require(layer.Get(model_keys::kAttnQNorm), head_dim, 1, p + "attn_q_norm.weight") &&
+                    require(layer.Get(model_keys::kAttnKNorm), head_dim, 1, p + "attn_k_norm.weight") &&
+                    bind(model_keys::kQsaIndexerQProj, n_embd, int64_t(q4.indexer_n_head) * q4.indexer_head_dim) &&
+                    bind(model_keys::kQsaIndexerKProj, n_embd, q4.indexer_head_dim) &&
+                    bind(model_keys::kQsaIndexerQNorm, q4.indexer_head_dim, 1) &&
+                    bind(model_keys::kQsaIndexerKNorm, q4.indexer_head_dim, 1);
+                if (!ok) return fail_load("Qwen4 sparse-attention layer " + std::to_string(i) + " tensors mismatch");
+            }
+
+            const bool is_ple_layer = q4.HasPle() && static_cast<int32_t>(i) == q4.ple_layer;
+            if (is_ple_layer) {
+                ok = bind(model_keys::kPleKey, n_embd, hc_dim) && bind(model_keys::kPleValue, n_embd, n_embd) &&
+                     bind(model_keys::kPleNormKey, hc_dim, 1) && bind(model_keys::kPleNormQuery, hc_dim, 1) &&
+                     bind(model_keys::kPleNormConv, hc_dim, 1);
+                ggml_tensor* conv = get_layer_tensor_any(i, {model_keys::kPleConv1d});
+                // Depthwise kernel: [kernel, channels] or [kernel, 1, channels].
+                const bool conv_ok = conv && conv->ne[0] == static_cast<int64_t>(q4.ple_conv_kernel) &&
+                                     conv->ne[1] * conv->ne[2] == hc_dim && conv->ne[3] == 1;
+                layer.Set(model_keys::kPleConv1d, conv);
+                if (!ok || !conv_ok) {
+                    return fail_load("Qwen4 n-gram embedding layer tensors are missing or mis-shaped");
+                }
+            } else if (get_layer_tensor_any(i, {model_keys::kPleKey, model_keys::kPleValue, model_keys::kPleConv1d})) {
+                return fail_load("Qwen4 GGUF has n-gram embedding tensors on layer " + std::to_string(i) +
+                                 ", which ple.layers does not list");
+            }
+
+            if (!layer.Get(model_keys::kMoeGate) || !layer.Get(model_keys::kFfnSharedGate) ||
+                !layer.Get(model_keys::kFfnGate) || !layer.Get(model_keys::kFfnUp) ||
+                !layer.Get(model_keys::kFfnDown)) {
+                return fail_load("Qwen4 layer " + std::to_string(i) + " is missing its router or shared expert");
+            }
+        }
+        std::cout << "[DenseCore] Qwen4 tensors bound: hc_streams=" << hc << " ple_table="
+                  << (model->qwen4_ple_token_embeddings ? describe(model->qwen4_ple_token_embeddings) : "none")
+                  << std::endl;
     }
 
     // Populate any missing layer tensors from GGUF metadata.

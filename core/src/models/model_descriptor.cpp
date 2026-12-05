@@ -82,6 +82,15 @@ constexpr ModelDescriptor kDescriptors[] = {
      true,
      false,
      {.requires_q_norm = true, .requires_k_norm = true, .is_hybrid_ssm = true}},
+    {ModelVariant::QWEN4,
+     ModelArch::QWEN4,
+     "qwen4exp",
+     TokenizerFamily::QWEN35_UNICODE_BPE,
+     PromptTemplateFamily::CHATML,
+     true,
+     false,
+     false,
+     {.requires_q_norm = true, .requires_k_norm = true, .is_hybrid_ssm = true, .uses_hyper_connections = true}},
     {ModelVariant::LFM2MOE,
      ModelArch::LFM2,
      "lfm2moe",
@@ -226,6 +235,7 @@ ModelVariant InferVariantFromModel(const TransformerModel* model) {
     case ModelArch::QWEN2: return ModelVariant::QWEN2;
     case ModelArch::QWEN3: return ModelVariant::QWEN3;
     case ModelArch::QWEN35: return ModelVariant::QWEN35;
+    case ModelArch::QWEN4: return ModelVariant::QWEN4;
     case ModelArch::LFM2: return ModelVariant::LFM2MOE;
     case ModelArch::GLM4_MOE: return ModelVariant::GLM4_MOE;
     case ModelArch::GLM5_DSA: return ModelVariant::GLM5_DSA;
@@ -275,6 +285,10 @@ ResolvedModelDescriptor ResolveModelDescriptorFromArchName(std::string_view arch
     if (MatchesAny(lowered, std::array<std::string_view, 6>{"qwen3next", "qwen3_next", "qwen3-next", "qwen3codernext",
                                                             "qwen3_coder_next", "qwen3-coder-next"})) {
         return make_result(DescribeModelVariant(ModelVariant::QWEN3NEXT));
+    }
+    if (MatchesAny(lowered, std::array<std::string_view, 6>{"qwen4exp", "qwen4", "qwen4_moe", "qwen4moe",
+                                                            "qwen4_moe_text", "qwen4_exp"})) {
+        return make_result(DescribeModelVariant(ModelVariant::QWEN4));
     }
     if (MatchesAny(lowered,
                    std::array<std::string_view, 10>{"qwen38", "qwen3.8", "qwen3_8", "qwen3-8", "qwen3.8-27b",
@@ -375,6 +389,10 @@ TokenizerFamily ResolveTokenizerFamilyFromMetadata(std::string_view tokenizer_ty
     const std::string lowered = AsciiLower(tokenizer_type);
     if (lowered.empty()) {
         return TokenizerFamily::UNKNOWN;
+    }
+    // llama.cpp maps tokenizer.ggml.pre=qwen4 to the Qwen3.5 pre-tokenizer.
+    if (lowered.find("qwen4") != std::string::npos) {
+        return TokenizerFamily::QWEN35_UNICODE_BPE;
     }
     if (lowered.find("qwen38") != std::string::npos || lowered.find("qwen3.8") != std::string::npos ||
         lowered.find("qwen36") != std::string::npos || lowered.find("qwen3.6") != std::string::npos) {
@@ -484,7 +502,7 @@ PromptTemplateFamily ResolvePromptTemplateFamily(const TransformerModel* model) 
 
 bool IsKnownTokenizerModel(std::string_view tokenizer_name) {
     const std::string lowered = AsciiLower(tokenizer_name);
-    static constexpr std::array<std::string_view, 28> kKnown = {
+    static constexpr std::array<std::string_view, 30> kKnown = {
         "llama",
         "gpt2",
         "qwen2",
@@ -498,6 +516,8 @@ bool IsKnownTokenizerModel(std::string_view tokenizer_name) {
         "qwen3.6",
         "qwen38",
         "qwen3.8",
+        "qwen4",
+        "qwen4exp",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
         "mistral",
@@ -526,6 +546,7 @@ const char* ModelVariantName(ModelVariant variant) {
     case ModelVariant::QWEN35: return "qwen35";
     case ModelVariant::QWEN36: return "qwen36";
     case ModelVariant::QWEN38: return "qwen38";
+    case ModelVariant::QWEN4: return "qwen4";
     case ModelVariant::LFM2MOE: return "lfm2moe";
     case ModelVariant::GLM4_MOE: return "glm4_moe";
     case ModelVariant::GLM5_DSA: return "glm5_dsa";

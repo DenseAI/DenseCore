@@ -23,6 +23,7 @@ static const char* MatmulModelFamilyName(ModelVariant variant) {
     case ModelVariant::QWEN35: return "qwen35";
     case ModelVariant::QWEN36: return "qwen36";
     case ModelVariant::QWEN38: return "qwen38";
+    case ModelVariant::QWEN4: return "qwen4";
     case ModelVariant::GEMMA4: return "gemma4";
     case ModelVariant::LFM2MOE: return "lfm2";
     case ModelVariant::GEMMA: return "gemma";

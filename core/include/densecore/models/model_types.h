@@ -52,6 +52,7 @@ enum class ModelArch : uint8_t {
 
     // Hybrid SSM-Transformer Architectures
     QWEN35,  // Qwen3.5 (Mamba2 SSM + Attention hybrid)
+    QWEN4,   // Qwen4 (GGUF qwen4exp): Gated DeltaNet + Qwen Sparse Attention hybrid with hyper-connections
 
     // Hybrid Conv-Transformer Architectures
     LFM2,  // LFM2 / LFM2.5 (double-gated short conv + GQA attention, MoE FFN)
@@ -70,6 +71,7 @@ enum class ModelVariant : uint8_t {
     QWEN35,
     QWEN36,
     QWEN38,
+    QWEN4,
     LFM2MOE,
     GLM4_MOE,
     GLM5_DSA,
@@ -97,6 +99,7 @@ struct ModelArchFlags {
     bool is_glm_dsa = false;                 // GLM-5: MLA + DSA attention path
     bool is_gemma4 = false;                  // Gemma4: alternate KV-head metadata and MoE routing
     bool uses_unit_offset_rms_norm = false;  // Gemma1/2-style RMSNorm uses (1 + weight)
+    bool uses_hyper_connections = false;     // Qwen4: multi-stream residual replaces per-layer norms
 };
 
 // Forward declaration for RoPE table (defined in densecore/simd/simd_ops.h)
@@ -244,7 +247,53 @@ static constexpr const char* kGemma4PostPerLayerInputNorm = "gemma4.post_per_lay
 static constexpr const char* kGemma4LayerOutputScale = "gemma4.layer_output_scale.weight";
 static constexpr const char* kGemma4PackedGateUpExpert = "gemma4.ffn_gate_up_expert.weight";
 static constexpr const char* kGemma4PackedDownScale = "gemma4.ffn_down_expert.scale";
+// Qwen4 (qwen4exp) keys. These are the GGUF per-layer suffixes, so the generic
+// GGUF population pass binds them without aliases.
+static constexpr const char* kHcAttnNorm = "hc_attn_norm.weight";
+static constexpr const char* kHcAttnDownInject = "hc_attn_down_inject.weight";  // [hc*n_embd, low_rank + hc]
+static constexpr const char* kHcAttnUp = "hc_attn_up.weight";                   // [low_rank, hc*n_embd]
+static constexpr const char* kHcFfnNorm = "hc_ffn_norm.weight";
+static constexpr const char* kHcFfnDownInject = "hc_ffn_down_inject.weight";
+static constexpr const char* kHcFfnUp = "hc_ffn_up.weight";
+static constexpr const char* kQsaIndexerQProj = "indexer.q_proj.weight";
+static constexpr const char* kQsaIndexerKProj = "indexer.k_proj.weight";
+static constexpr const char* kQsaIndexerQNorm = "indexer.q_norm.weight";
+static constexpr const char* kQsaIndexerKNorm = "indexer.k_norm.weight";
+static constexpr const char* kPleKey = "ple_key.weight";
+static constexpr const char* kPleValue = "ple_value.weight";
+static constexpr const char* kPleNormKey = "ple_norm_key.weight";
+static constexpr const char* kPleNormQuery = "ple_norm_query.weight";
+static constexpr const char* kPleNormConv = "ple_norm_conv.weight";
+static constexpr const char* kPleConv1d = "ple_conv1d.weight";
 }  // namespace model_keys
+
+// Qwen4 (GGUF arch qwen4exp) hyperparameters beyond the shared hybrid-SSM set.
+// Populated only when arch == ModelArch::QWEN4; validated fail-closed at load.
+struct Qwen4HyperParams {
+    // Hyper-connections: hc_count parallel residual streams mixed through a
+    // rank-hc_low_rank bottleneck before every token mixer and every FFN.
+    uint32_t hc_count = 0;
+    uint32_t hc_low_rank = 0;
+    // Qwen Sparse Attention indexer (full-attention layers only).
+    uint32_t indexer_n_head = 0;
+    uint32_t indexer_head_dim = 0;
+    uint32_t indexer_top_k = 0;           // token budget; top_k / compress_ratio pooled blocks are kept
+    uint32_t indexer_compress_ratio = 0;  // tokens per pooled indexer key block (one ratio per model)
+    // Hashed n-gram embedding ("PLE") injected at a single linear-attention layer.
+    int32_t ple_layer = -1;  // 0-based trunk layer, -1 when absent
+    uint32_t ple_ngram_size = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_n_heads = 0;  // (ple_ngram_size - 1) * ple_heads_per_ngram
+    uint32_t ple_conv_kernel = 0;
+    uint32_t ple_head_dim = 0;  // embedding_length_per_layer_input
+    int32_t ple_eos_token_id = -1;
+    int32_t ple_image_token_id = 0;
+    std::vector<uint64_t> ple_layer_multipliers;  // ple_ngram_size entries
+    std::vector<uint32_t> ple_head_offsets;       // ple_n_heads entries, int32-representable
+    std::vector<uint32_t> ple_head_vocab_sizes;   // ple_n_heads entries, non-zero
+
+    bool HasPle() const { return ple_layer >= 0 && ple_n_heads > 0; }
+};
 
 // ============================================================================
 // Generic Graph Operation Node
@@ -630,6 +679,13 @@ struct TransformerModel {
     struct ggml_tensor* gemma4_per_layer_model_projection = nullptr;
     struct ggml_tensor* gemma4_per_layer_projection_norm = nullptr;
     struct ggml_tensor* gemma4_per_layer_token_embeddings = nullptr;
+
+    // Qwen4 (populated when arch == ModelArch::QWEN4)
+    Qwen4HyperParams qwen4;
+    struct ggml_tensor* qwen4_output_hc_norm = nullptr;  // final stream mixer; Qwen4 has no output_norm
+    struct ggml_tensor* qwen4_output_hc_down = nullptr;
+    struct ggml_tensor* qwen4_output_hc_up = nullptr;
+    struct ggml_tensor* qwen4_ple_token_embeddings = nullptr;  // [ple_head_dim, n_rows] hashed n-gram table
 
     // MoE routing parameters (GLM-4.5 / GLM-5 and similar)
     int moe_n_shared_experts = 0;

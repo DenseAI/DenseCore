@@ -1247,6 +1247,7 @@ const char* ModelGraphBridge::GetGraphName(ModelArch arch) {
     case ModelArch::SIGLIP: return "siglip";
     case ModelArch::WHISPER: return "whisper_encoder";
     case ModelArch::QWEN35: return nullptr;
+    case ModelArch::QWEN4: return nullptr;
     case ModelArch::UNKNOWN: return nullptr;
     default: return "llm_universal";  // Default fallback for all LLMs
     }
